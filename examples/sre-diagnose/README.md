@@ -1,14 +1,15 @@
 # SRE Incident Diagnosis
 
-An Autonomy app that enables developers to diagnose infrastructure problems directly from Cursor IDE using autonomous diagnostic agents with secure credential retrieval via human-in-the-loop approval.
+An Autonomy app that enables developers to diagnose infrastructure problems directly from Cursor IDE using autonomous diagnostic agents with secure credential retrieval via human-in-the-loop approval or **1Password Connect**.
 
 ## Overview
 
 This app demonstrates:
 
 - **Orchestrator Agent**: Analyzes incident descriptions and coordinates diagnosis
-- **Human-in-the-Loop Approval**: Requests permission before accessing credentials
-- **Secure Credential Flow**: Credentials never enter the LLM conversation
+- **Human-in-the-Loop Approval**: Requests permission before accessing credentials (default)
+- **1Password Connect** (optional): Pass credentials to the Autonomy runtime so the agent can fetch them via `op://` references without pausing
+- **Secure Credential Flow**: Credentials never enter the LLM conversation until retrieved via the `get_secret` tool when Connect is configured
 - **Cursor Hooks Integration**: Deep integration with Cursor IDE for seamless diagnosis
 - **Real-time Streaming**: Live updates as diagnosis progresses
 
@@ -39,7 +40,20 @@ cp -r .cursor ~/.cursor
 
 Restart Cursor to load the hooks.
 
-### 3. Trigger Diagnosis
+### 3. (Optional) Configure 1Password Connect
+
+To pass credentials to the Autonomy runtime so the demo does not pause for manual approval:
+
+1. Set up [1Password Connect Server](https://developer.1password.com/docs/connect/get-started/) and a Secrets Automation workflow.
+2. Copy `secrets.example.yaml` to `secrets.yaml` and set:
+   - `OP_CONNECT_HOST`: Your Connect server URL (e.g. `https://connect.example.com`)
+   - `OP_CONNECT_TOKEN`: Your Connect API token
+3. In `autonomy.yaml`, uncomment the `env` block under the main container and reference `secrets.OP_CONNECT_HOST` and `secrets.OP_CONNECT_TOKEN`.
+4. Optionally set `OP_CONNECT_AUTO_APPROVE: "1"` so the agent auto-resumes when it requests credentials (no approval step).
+
+When Connect is configured, the orchestrator agent receives a `get_secret(op_ref, field)` tool. After approval (or auto-approve), the agent can call `get_secret("op://Infrastructure/prod-db")` to retrieve credentials and continue the diagnosis. The `/health` endpoint reports `1password_connect: available` when Connect is reachable.
+
+### 4. Trigger Diagnosis
 
 In Cursor, you can now ask the agent to diagnose infrastructure issues:
 
@@ -87,6 +101,14 @@ The `sessionStart` hook sets these environment variables:
 | `SRE_SESSION_ID` | Cursor conversation ID for correlation |
 
 You can override `SRE_DIAGNOSE_URL` in your environment to point to a different instance.
+
+**1Password Connect** (when configured in the zone):
+
+| Variable | Description |
+|----------|-------------|
+| `OP_CONNECT_HOST` | 1Password Connect server URL |
+| `OP_CONNECT_TOKEN` | Connect API token from Secrets Automation |
+| `OP_CONNECT_AUTO_APPROVE` | Set to `"1"` to auto-resume when credentials are requested (no approval UI) |
 
 ### Audit Logs
 
@@ -206,10 +228,10 @@ Health check endpoint.
 2. **Orchestrator Agent analyzes** the incident and identifies:
    - Type of incident (database, network, cloud, etc.)
    - Potential root causes
-   - Required credentials for investigation
-3. **Agent requests approval** using `ask_user_for_input`
-4. **User approves/denies** via API or dashboard
-5. **If approved**, agent proceeds with deeper diagnosis
+   - Required credentials for investigation (as `op://` references)
+3. **Agent requests approval** using `ask_user_for_input` (or, when 1Password Connect is configured and `OP_CONNECT_AUTO_APPROVE=1`, the flow auto-resumes)
+4. **User approves/denies** via API or dashboard (or skip when Connect auto-approves)
+5. **If approved**, agent proceeds: when Connect is configured it calls `get_secret(op_ref)` to retrieve credentials, then continues diagnosis
 6. **Results returned** to the user
 
 ## Testing
@@ -237,6 +259,7 @@ curl -X POST https://a9eb812238f753132652ae09963a05e9-srediag.cluster.autonomy.c
 ```
 sre-diagnose/
 ├── autonomy.yaml              # Zone configuration
+├── secrets.example.yaml       # Example for OP_CONNECT_* (optional)
 ├── README.md                  # This file
 ├── .cursor/
 │   ├── hooks.json             # Cursor hooks configuration
@@ -248,10 +271,28 @@ sre-diagnose/
     └── main/
         ├── Dockerfile         # Container image
         ├── main.py            # FastAPI server + agents
+        ├── onepassword_connect.py  # 1Password Connect client (op:// resolution)
+        ├── requirements.txt   # Python deps (requests for Connect)
         └── index.html         # Status dashboard
 ```
 
 ## Troubleshooting
+
+### Docker build fails: "content digest not found" / DOCKER_BUILDKIT=0
+
+The autonomy CLI runs `docker build` with `DOCKER_BUILDKIT=0` (legacy builder), which can fail with `failed to export image: NotFound: content digest sha256:... not found` when building for `--platform linux/amd64`.
+
+**Workaround – force BuildKit via a wrapper (from the `sre-diagnose` directory):**
+
+```bash
+chmod +x docker-buildkit-wrapper.sh
+ln -sf docker-buildkit-wrapper.sh docker
+PATH="$(pwd):$PATH" autonomy zone deploy
+```
+
+This makes the CLI invoke a wrapper that sets `DOCKER_BUILDKIT=1` before calling the real `docker`, so the build uses BuildKit and the digest error goes away.
+
+**Long-term:** Ask Autonomy to enable BuildKit for zone deploy (e.g. support@autonomy.computer), or if you build the autonomy CLI from source, change the code that runs `docker build` to stop setting `DOCKER_BUILDKIT=0`.
 
 ### Hooks not working
 

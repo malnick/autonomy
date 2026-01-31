@@ -1,0 +1,2 @@
+# For 1Password Connect client (optional)
+requests>=2.28.0

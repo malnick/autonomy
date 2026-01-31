@@ -1,17 +1,33 @@
 """SRE Incident Diagnosis - Main Entry Point
 
 Provides HTTP API for incident diagnosis with human-in-the-loop credential approval.
+Supports 1Password Connect so credentials can be passed to the Autonomy runtime
+without pausing (set OP_CONNECT_HOST and OP_CONNECT_TOKEN).
 """
 
 from autonomy import Agent, HttpServer, Model, Node, NodeDep
+from autonomy.tools import Tool
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import Optional
+import os
 import uuid
 import json
 import secrets
 from datetime import datetime
+
+# Optional 1Password Connect integration
+try:
+  from onepassword_connect import (
+    connect_available,
+    extract_op_refs_from_text,
+    get_item_by_op_ref,
+  )
+except ImportError:
+  connect_available = lambda: False
+  extract_op_refs_from_text = lambda t: []
+  get_item_by_op_ref = None
 
 
 # === Request/Response Models ===
@@ -89,7 +105,35 @@ After your analysis, you MUST use ask_user_for_input to request approval with a 
 
 Reply 'approve' to grant access, or 'deny' to cancel."
 
+If you have the get_secret tool: after the user approves, call get_secret with each op:// reference
+to retrieve credentials, then use them to complete the diagnosis (e.g. connect to the database).
+
 Be concise but thorough. Focus on actionable insights."""
+
+
+# === 1Password Connect tool (when Connect is configured) ===
+
+def get_secret(op_ref: str, field: Optional[str] = None) -> str:
+  """Fetch a secret from 1Password Connect by op:// reference (e.g. op://Infrastructure/prod-db).
+  Returns a JSON object of field names to values; pass field to get a single value."""
+  if get_item_by_op_ref is None:
+    return json.dumps({"error": "1Password Connect is not configured"})
+  try:
+    fields = get_item_by_op_ref(op_ref)
+    if field:
+      if field not in fields:
+        return json.dumps({"error": f"Field '{field}' not found; available: {list(fields.keys())}"})
+      return json.dumps({field: fields[field]})
+    return json.dumps(fields)
+  except Exception as e:
+    return json.dumps({"error": str(e)})
+
+
+def _sre_tools():
+  """Return tools for the orchestrator agent; includes get_secret when Connect is available."""
+  if connect_available():
+    return [Tool(get_secret)]
+  return []
 
 
 # === FastAPI App ===
@@ -109,11 +153,16 @@ async def index():
 
 @app.get("/health")
 async def health():
-  """Health check endpoint."""
-  return JSONResponse(
-    content={"status": "healthy", "service": "sre-diagnose"},
-    status_code=200
-  )
+  """Health check endpoint. Reports 1Password Connect status when configured."""
+  payload = {"status": "healthy", "service": "sre-diagnose"}
+  try:
+    if connect_available():
+      payload["1password_connect"] = "available"
+    elif os.environ.get("OP_CONNECT_HOST"):
+      payload["1password_connect"] = "configured_unavailable"
+  except Exception:
+    payload["1password_connect"] = "error"
+  return JSONResponse(content=payload, status_code=200)
 
 
 def extract_text_from_snippet(snippet):
@@ -170,12 +219,14 @@ async def diagnose(request: DiagnoseRequest, node: NodeDep):
   }
 
   # Create the orchestrator agent with human-in-the-loop enabled
+  # When 1Password Connect is configured, agent gets get_secret tool to fetch credentials
   agent = await Agent.start(
     node=node,
     name=agent_name,
     instructions=ORCHESTRATOR_INSTRUCTIONS,
     model=Model("claude-sonnet-4-v1"),
     enable_ask_for_user_input=True,
+    tools=_sre_tools(),
   )
 
   # Store agent reference for later resume
@@ -219,11 +270,63 @@ After your initial analysis, use ask_user_for_input to request approval for the 
 
         # Check for waiting_for_input phase
         if phase == "waiting_for_input":
+          session["approval_prompt"] = text or full_analysis
+          session["analysis"] = full_analysis
+
+          # When 1Password Connect is configured and auto-approve is on, resume without pausing
+          if connect_available() and os.environ.get("OP_CONNECT_AUTO_APPROVE") == "1":
+            session["status"] = "approved"
+            session["phase"] = "credentials_approved"
+            yield json.dumps({
+              "type": "approval_auto_granted",
+              "session_id": session_id,
+              "status": "approved",
+              "phase": "credentials_approved",
+              "message": "Credentials available via 1Password Connect; agent will use get_secret."
+            }) + "\n"
+            resume_msg = (
+              "Approved. Credentials are available from 1Password Connect. "
+              "Use the get_secret tool with each op:// reference from your approval request to retrieve them, "
+              "then proceed with the diagnosis."
+            )
+            async for res in agent.send_stream(resume_msg, timeout=120):
+              rtext, rphase = extract_text_from_snippet(res.snippet)
+              if rtext:
+                full_analysis += rtext
+                session["analysis"] = full_analysis
+                yield json.dumps({"type": "text", "text": rtext}) + "\n"
+              if rphase == "waiting_for_input":
+                session["status"] = "waiting_for_approval"
+                session["phase"] = "waiting_for_approval"
+                session["approval_pending"] = True
+                yield json.dumps({
+                  "type": "approval_required",
+                  "session_id": session_id,
+                  "status": "waiting_for_approval",
+                  "phase": "waiting_for_approval",
+                  "prompt": session["approval_prompt"]
+                }) + "\n"
+                break
+            else:
+              session["status"] = "completed"
+              session["phase"] = "diagnosis_complete"
+              yield json.dumps({
+                "type": "diagnosis_complete",
+                "session_id": session_id,
+                "status": "completed",
+                "phase": "diagnosis_complete"
+              }) + "\n"
+            if session_id in active_agents:
+              del active_agents[session_id]
+            try:
+              await Agent.stop(node, agent_name)
+            except Exception:
+              pass
+            return
+
           session["status"] = "waiting_for_approval"
           session["phase"] = "waiting_for_approval"
           session["approval_pending"] = True
-          session["approval_prompt"] = text or full_analysis
-          session["analysis"] = full_analysis
 
           yield json.dumps({
             "type": "approval_required",

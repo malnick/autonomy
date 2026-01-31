@@ -5,3 +5,8 @@ pods:
     containers:
       - name: main
         image: main
+        # Optional: set when using 1Password Connect to pass credentials to the runtime
+        # env:
+        #   OP_CONNECT_HOST: secrets.OP_CONNECT_HOST
+        #   OP_CONNECT_TOKEN: secrets.OP_CONNECT_TOKEN
+        #   OP_CONNECT_AUTO_APPROVE: "1"   # optional: auto-resume without pausing for approval

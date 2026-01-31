@@ -1,0 +1,8 @@
+# Avoid sending swap/junk into build context (can trigger digest issues with legacy builder)
+*.swp
+*.swo
+*~
+__pycache__
+.git
+.gitignore
+.dockerignore

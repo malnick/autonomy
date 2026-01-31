@@ -526,6 +526,14 @@
               document.getElementById("approval-message").textContent = data.prompt || "Approval needed";
               updateSessionDetail();
               fetchSessions();
+            } else if (data.type === "approval_auto_granted") {
+              addLog("Credentials auto-approved via 1Password Connect", "info");
+              updateSessionDetail();
+              fetchSessions();
+            } else if (data.type === "diagnosis_complete") {
+              addLog("Diagnosis complete!", "info");
+              updateSessionDetail();
+              fetchSessions();
             } else if (data.type === "session_complete") {
               addLog("Analysis complete", "info");
               updateSessionDetail();
